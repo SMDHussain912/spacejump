@@ -38,8 +38,24 @@ object Models {
     val choices = listOf(DEEPSEEK_FLASH, GPT_TERRA, GEMINI_FLASH, CLAUDE_OPUS)
 }
 
+/**
+ * Both services speak the same OpenAI-style chat API, so the only thing that changes is the base URL
+ * (and a few OpenRouter-only request fields). Which one to use is read from the key itself:
+ * NVIDIA keys start with "nvapi-", everything else is treated as an OpenRouter key.
+ */
+object Endpoints {
+    const val OPENROUTER = "https://openrouter.ai/api/v1"
+    const val NVIDIA = "https://integrate.api.nvidia.com/v1"
+
+    fun forKey(apiKey: String): String =
+        if (apiKey.trim().startsWith("nvapi-")) NVIDIA else OPENROUTER
+}
+
 class OpenRouterPlanner(private val modelId: String, private val apiKey: String) : Planner {
     override val name: String = modelId.substringAfter('/')
+
+    private val baseUrl = Endpoints.forKey(apiKey)
+    private val onOpenRouter = baseUrl == Endpoints.OPENROUTER
 
     private var sendsImages = true
 
@@ -75,24 +91,27 @@ class OpenRouterPlanner(private val modelId: String, private val apiKey: String)
             .put("stream", true)
             .put("max_tokens", 400)
             .put("temperature", 0)
-            .put("provider", JSONObject().put("sort", "latency"))
-            .put("reasoning", JSONObject().put("effort", "low").put("exclude", true))
             .put(
                 "messages", JSONArray()
                     .put(JSONObject().put("role", "system").put("content", Brief.system))
                     .put(JSONObject().put("role", "user").put("content", content))
             )
+        if (onOpenRouter) {
+            // These two fields only exist on OpenRouter; other services may reject them.
+            body.put("provider", JSONObject().put("sort", "latency"))
+            body.put("reasoning", JSONObject().put("effort", "low").put("exclude", true))
+        }
 
-        val call = http.newCall(
-            Request.Builder()
-                .url("https://openrouter.ai/api/v1/chat/completions")
-                .header("Authorization", "Bearer $apiKey")
-                .header("Accept", "text/event-stream")
+        val builder = Request.Builder()
+            .url("$baseUrl/chat/completions")
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "text/event-stream")
+        if (onOpenRouter) {
+            builder
                 .header("HTTP-Referer", "https://github.com/ManiraM-1/spacejump")
                 .header("X-Title", "SpaceJump")
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-        )
+        }
+        val call = http.newCall(builder.post(body.toString().toRequestBody("application/json".toMediaType())).build())
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
         val stream = MoveStream()
         try {
@@ -106,6 +125,9 @@ class OpenRouterPlanner(private val modelId: String, private val apiKey: String)
                             throw Retryable("$name: doesn't accept screenshots, retrying with text only")
                         }
                         if (code == 402) throw PlannerException(creditProblem(name, why))
+                        if (code == 401 || code == 403) {
+                            throw PlannerException("$name: HTTP $code $why. Check that the key is right and allowed to use this model.".trim())
+                        }
                         if (code == 408 || code == 429 || code >= 500) throw Retryable("$name: HTTP $code $why".trim())
                         throw PlannerException("$name: HTTP $code $why".trim())
                     }
@@ -144,7 +166,7 @@ class OpenRouterPlanner(private val modelId: String, private val apiKey: String)
     override suspend fun warm() {
         try {
             withContext(Dispatchers.IO) {
-                http.newCall(Request.Builder().url("https://openrouter.ai/api/v1/models").head().build()).execute().close()
+                http.newCall(Request.Builder().url("$baseUrl/models").head().build()).execute().close()
             }
         } catch (e: CancellationException) {
             throw e
